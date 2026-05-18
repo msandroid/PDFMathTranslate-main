@@ -74,7 +74,7 @@ _FONT_PUBLIC_URLS: Dict[str, list[str]] = {
 }
 
 # Older app bundles may still ship legacy basenames; try these after the canonical name.
-_LEGACY_BUNDLE_FONT_ALIASES: Dict[str, tuple] = {
+_LEGACY_BUNDLE_FONT_ALIASES: Dict[str, tuple[str, ...]] = {
     "NotoSerifCJKjp-Regular.otf": ("SourceHanSerifJP-Regular.ttf",),
     "NotoSerifCJKsc-Regular.otf": ("SourceHanSerifCN-Regular.ttf",),
     "NotoSerifCJKtc-Regular.otf": ("SourceHanSerifTW-Regular.ttf",),
@@ -183,6 +183,11 @@ def translate_patch(
 ) -> None:
     rsrcmgr = PDFResourceManager()
     layout = {}
+    embed_path = ""
+    if kwarg:
+        fp = kwarg.get("font_path")
+        if fp:
+            embed_path = str(fp)
     device = TranslateConverter(
         rsrcmgr,
         vfont,
@@ -197,6 +202,7 @@ def translate_patch(
         envs,
         prompt,
         ignore_cache,
+        embed_font_path=embed_path,
     )
 
     assert device is not None
@@ -295,7 +301,9 @@ def translate_patch(
             doc_zh.update_object(page.page_xref, "<<>>")
             doc_zh.update_stream(page.page_xref, b"")
             doc_zh[page.pageno].set_contents(page.page_xref)
+            logger.debug("translate_patch: processing page %d", page.pageno)
             interpreter.process_page(page)
+            logger.debug("translate_patch: page %d done, obj_patch size=%d", page.pageno, len(obj_patch))
 
     device.close()
     return obj_patch
@@ -327,12 +335,21 @@ def translate_stream(
         noto_name = NOTO_NAME
         noto = Font(noto_name, font_path)
         font_list.append((noto_name, font_path))
+        logger.warning(
+            "pdf2zh: translate_stream lang_out=%s embed_font=%s noto_name=%s",
+            lang_out,
+            font_path,
+            noto_name,
+        )
     else:
         logger.warning(
-            "Remote font unavailable; using built-in tiro only for layout metrics"
+            "pdf2zh: remote/bundle font unavailable for lang_out=%s; "
+            "using built-in tiro only (CJK/Latin PDF text may mojibake)",
+            lang_out,
         )
         noto_name = "tiro"
         noto = Font("tiro", None)
+        font_path = ""
 
     doc_en = Document(stream=stream)
     stream = io.BytesIO()
@@ -371,26 +388,39 @@ def translate_stream(
 
     fp = io.BytesIO()
 
+    logger.debug("translate_stream: saving doc_zh to BytesIO before translate_patch")
     doc_zh.save(fp)
+    logger.debug("translate_stream: calling translate_patch")
     obj_patch: dict = translate_patch(fp, **locals())
+    logger.debug("translate_stream: translate_patch done, applying %d patches", len(obj_patch))
 
     for obj_id, ops_new in obj_patch.items():
-        # ops_old=doc_en.xref_stream(obj_id)
-        # print(obj_id)
-        # print(ops_old)
-        # print(ops_new.encode())
         doc_zh.update_stream(obj_id, ops_new.encode())
+    logger.debug("translate_stream: update_stream done")
 
+    # On iOS (skip_subset_fonts=True), skip dual-page document construction and subset_fonts.
+    # doc_en.insert_file / move_page / doc_en.write can hang on iOS due to fitz C-extension
+    # behavior under the Python GIL held by a Task.detached thread.
+    # garbage=1 (remove unused objects only) is used instead of garbage=3 to reduce memory
+    # pressure and processing time on iOS.
+    if skip_subset_fonts:
+        logger.debug("translate_stream: skip_subset_fonts=True, skipping dual PDF and subset_fonts; writing mono only")
+        mono_bytes = doc_zh.write(deflate=True, garbage=1, use_objstms=1)
+        logger.debug("translate_stream: doc_zh.write done, mono_bytes=%d", len(mono_bytes))
+        return (mono_bytes, None)
+
+    logger.debug("translate_stream: building dual PDF (insert_file + move_page)")
     doc_en.insert_file(doc_zh)
     for id in range(page_count):
         doc_en.move_page(page_count + id, id * 2 + 1)
-    if not skip_subset_fonts:
-        doc_zh.subset_fonts(fallback=True)
-        doc_en.subset_fonts(fallback=True)
-    return (
-        doc_zh.write(deflate=True, garbage=3, use_objstms=1),
-        doc_en.write(deflate=True, garbage=3, use_objstms=1),
-    )
+    logger.debug("translate_stream: subset_fonts start")
+    doc_zh.subset_fonts(fallback=True)
+    doc_en.subset_fonts(fallback=True)
+    logger.debug("translate_stream: writing mono + dual PDFs")
+    mono_bytes = doc_zh.write(deflate=True, garbage=3, use_objstms=1)
+    dual_bytes = doc_en.write(deflate=True, garbage=3, use_objstms=1)
+    logger.debug("translate_stream: write done mono=%d dual=%d", len(mono_bytes), len(dual_bytes))
+    return (mono_bytes, dual_bytes)
 
 
 def convert_to_pdfa(input_path, output_path):
@@ -542,6 +572,17 @@ def translate(
 
 def download_remote_fonts(lang: str) -> Optional[str]:
     lang = lang.lower()
+    # Prefer Go Noto Universal from the app bundle for every target language when present.
+    # Noto Serif CJK OTF + Latin via has_glyph() alone caused mojibake on iOS for mixed scripts.
+    gonoto_bundled = _try_font_from_bundle_dir("GoNotoKurrent-Regular.ttf")
+    if gonoto_bundled:
+        logger.warning(
+            "pdf2zh: using bundled GoNoto universal font for lang=%s: %s",
+            lang,
+            gonoto_bundled,
+        )
+        return gonoto_bundled
+
     LANG_NAME_MAP = {
         **{la: "GoNotoKurrent-Regular.ttf" for la in noto_list},
         **{
@@ -559,6 +600,7 @@ def download_remote_fonts(lang: str) -> Optional[str]:
 
     bundled = _try_font_from_bundle_dir(font_name)
     if bundled:
+        logger.warning("pdf2zh: using bundled font for lang=%s: %s", lang, bundled)
         return bundled
 
     # docker

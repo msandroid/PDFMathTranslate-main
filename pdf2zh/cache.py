@@ -41,6 +41,20 @@ else:
     _TranslationCache = None
 
 
+def _sqlite_cache_enabled() -> bool:
+    """Whether to use peewee/SQLite for translation cache persistence.
+
+    iOS embedded PDF jobs run Python on a cooperative pool thread after
+    PyEval_SaveThread. GC during translate_stream (e.g. scipy import on page 2)
+    can finalize pysqlite statements and trip Apple's interposed sqlite
+    (isBulkReadStatement assert). In-memory cache avoids that path.
+    """
+    if not _HAS_PEEWEE:
+        return False
+    flag = os.environ.get("PDF2ZH_DISABLE_SQLITE_CACHE", "").strip().lower()
+    return flag not in ("1", "true", "yes")
+
+
 class TranslationCache:
     @staticmethod
     def _sort_dict_recursively(obj):
@@ -85,7 +99,7 @@ class TranslationCache:
     # Since peewee and the underlying sqlite are thread-safe,
     # get and set operations don't need locks.
     def get(self, original_text: str) -> Optional[str]:
-        if _HAS_PEEWEE and _TranslationCache is not None:
+        if _sqlite_cache_enabled() and _TranslationCache is not None:
             result = _TranslationCache.get_or_none(
                 translate_engine=self.translate_engine,
                 translate_engine_params=self.translate_engine_params,
@@ -98,7 +112,7 @@ class TranslationCache:
             return self._memory_cache.get(key)
 
     def set(self, original_text: str, translation: str):
-        if _HAS_PEEWEE and _TranslationCache is not None:
+        if _sqlite_cache_enabled() and _TranslationCache is not None:
             try:
                 _TranslationCache.create(
                     translate_engine=self.translate_engine,
@@ -113,13 +127,54 @@ class TranslationCache:
             key = (self.translate_engine, self.translate_engine_params, original_text)
             self._memory_cache[key] = translation
 
+    def set_many(self, pairs: list) -> None:
+        """Batch cache writes (one SQLite transaction when peewee is available)."""
+        if not pairs:
+            return
+        if _sqlite_cache_enabled() and _TranslationCache is not None:
+            with db.atomic():
+                for original_text, translation in pairs:
+                    try:
+                        _TranslationCache.create(
+                            translate_engine=self.translate_engine,
+                            translate_engine_params=self.translate_engine_params,
+                            original_text=original_text,
+                            translation=translation,
+                        )
+                    except Exception as e:
+                        logger.debug(f"Error setting cache (batch): {e}")
+        else:
+            for original_text, translation in pairs:
+                key = (self.translate_engine, self.translate_engine_params, original_text)
+                self._memory_cache[key] = translation
+
+
+def _resolve_cache_folder() -> str:
+    """Writable cache directory. iOS embedded apps cannot use ~/.cache (EPERM)."""
+    override = os.environ.get("PDF2ZH_CACHE_DIR", "").strip()
+    if override:
+        return override
+    if os.environ.get("PDF2ZH_EMBEDDED", "").strip().lower() in ("1", "true", "yes"):
+        import tempfile
+
+        return os.path.join(tempfile.gettempdir(), "pdf2zh")
+    return os.path.join(os.path.expanduser("~"), ".cache", "pdf2zh")
+
 
 def init_db(remove_exists=False):
     if not _HAS_PEEWEE:
         logger.debug("peewee not available, skipping database initialization")
         return
-    cache_folder = os.path.join(os.path.expanduser("~"), ".cache", "pdf2zh")
-    os.makedirs(cache_folder, exist_ok=True)
+    cache_folder = _resolve_cache_folder()
+    try:
+        os.makedirs(cache_folder, exist_ok=True)
+    except OSError as exc:
+        logger.warning(
+            "pdf2zh cache folder not writable (%s): %s; SQLite cache disabled",
+            cache_folder,
+            exc,
+        )
+        return
     # The current version does not support database migration, so add the version number to the file name.
     cache_db_path = os.path.join(cache_folder, "cache.v1.db")
     if remove_exists and os.path.exists(cache_db_path):
@@ -169,4 +224,12 @@ def clean_test_db(test_db):
         os.remove(shm_path)
 
 
-init_db()
+if _sqlite_cache_enabled():
+    try:
+        init_db()
+    except Exception:
+        logger.warning("pdf2zh cache init failed at import", exc_info=True)
+else:
+    logger.debug(
+        "pdf2zh SQLite translation cache disabled (PDF2ZH_DISABLE_SQLITE_CACHE); using in-memory cache"
+    )

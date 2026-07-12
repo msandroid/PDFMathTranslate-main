@@ -57,12 +57,21 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
     def __init__(
         self, rsrcmgr: PDFResourceManager, device: PDFDevice, obj_patch
     ) -> None:
-        self.rsrcmgr = rsrcmgr
-        self.device = device
+        super().__init__(rsrcmgr, device)
         self.obj_patch = obj_patch
 
     def dup(self) -> "PDFPageInterpreterEx":
         return self.__class__(self.rsrcmgr, self.device, self.obj_patch)
+
+    def init_state(self, ctm: Matrix) -> None:
+        """Match pdfminer-six 20250416+ color-space fields on older embedded builds."""
+        super().init_state(ctm)
+        if not hasattr(self, "scs"):
+            self.scs = None
+        if not hasattr(self, "ncs"):
+            self.ncs = None
+        if self.csmap and self.scs is None:
+            self.scs = self.ncs = next(iter(self.csmap.values()))
 
     def init_resources(self, resources: Dict[object, object]) -> None:
         # 重载设置 fontid 和 descent
@@ -163,8 +172,9 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
     # 重载返回调用参数（SCN）
     def do_SCN(self) -> None:
         """Set color for stroking operations."""
-        if self.graphicstate.scs:
-            n = self.graphicstate.scs.ncomponents
+        scs = getattr(self, "scs", None)
+        if scs:
+            n = scs.ncomponents
         else:
             if settings.STRICT:
                 raise PDFInterpreterError("No colorspace specified!")
@@ -175,8 +185,9 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
 
     def do_scn(self) -> None:
         """Set color for nonstroking operations"""
-        if self.graphicstate.ncs:
-            n = self.graphicstate.ncs.ncomponents
+        ncs = getattr(self, "ncs", None)
+        if ncs:
+            n = ncs.ncomponents
         else:
             if settings.STRICT:
                 raise PDFInterpreterError("No colorspace specified!")
@@ -224,8 +235,8 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 [xobj],
                 ctm=ctm,
             )
-            self.graphicstate.ncs = interpreter.graphicstate.ncs
-            self.graphicstate.scs = interpreter.graphicstate.scs
+            self.ncs = getattr(interpreter, "ncs", None)
+            self.scs = getattr(interpreter, "scs", None)
             try:  # 有的时候 form 字体加不上这里会烂掉
                 self.device.fontid = interpreter.fontid
                 self.device.fontmap = interpreter.fontmap
@@ -256,7 +267,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
         # log.debug("Processing page: %r", page)
         # print(page.mediabox,page.cropbox)
         # (x0, y0, x1, y1) = page.mediabox
-        (x0, y0, x1, y1) = page.cropbox
+        x0, y0, x1, y1 = page.cropbox
         if page.rotate == 90:
             ctm = (0, -1, 1, 0, -y0, x1)
         elif page.rotate == 180:
@@ -308,7 +319,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return
         while True:
             try:
-                (_, obj) = parser.nextobject()
+                _, obj = parser.nextobject()
             except PSEOF:
                 break
             if isinstance(obj, PSKeyword):

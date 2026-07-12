@@ -1,19 +1,8 @@
 import json
-import sys
 from pathlib import Path
 from threading import RLock  # 改成 RLock
 import os
 import copy
-
-
-def _is_ios():
-    """Detect if running on iOS (BeeWare/Briefcase Python 3.12+)."""
-    if getattr(sys, 'platform', '') == 'ios':
-        return True
-    home = str(Path.home())
-    if '/var/mobile/' in home or '/private/var/mobile/' in home:
-        return True
-    return False
 
 
 class ConfigManager:
@@ -36,11 +25,7 @@ class ConfigManager:
             return
         self._initialized = True
 
-        if _is_ios():
-            # iOS sandbox: only Documents/, Library/, tmp/ are writable
-            self._config_path = Path.home() / "Library" / "Application Support" / "PDFMathTranslate" / "config.json"
-        else:
-            self._config_path = Path.home() / ".config" / "PDFMathTranslate" / "config.json"
+        self._config_path = Path.home() / ".config" / "PDFMathTranslate" / "config.json"
         self._config_data = {}
 
         # 这里不要再加锁，因为外层可能已经加了锁 (get_instance), RLock也无妨

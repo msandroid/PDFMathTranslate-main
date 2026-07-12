@@ -1,3 +1,17 @@
+"""pdf2zh converter tests.
+
+Run (from PDFMathTranslate-main, after `uv sync`):
+
+  uv run pytest test/test_converter.py -k noto_bold -v
+
+Do not use ``python3 -m unittest test.test_converter`` — ``test/`` is not a package.
+
+Zero-dependency wiring check (repo root):
+
+  python3 PDFMathTranslate-main/scripts/verify_translate_patch_noto_bold_wiring.py
+"""
+
+import inspect
 import unittest
 from unittest.mock import Mock, patch, MagicMock
 from pdfminer.layout import LTPage, LTChar, LTLine
@@ -104,6 +118,38 @@ class TestTranslateConverter(unittest.TestCase):
                 lang_out="zh",
                 service="InvalidService",
             )
+
+    def test_translate_patch_positional_wiring(self):
+        """Mirror translate_patch() positional args (upstream high_level.py)."""
+        sig = inspect.signature(TranslateConverter.__init__)
+        params = list(sig.parameters.keys())[1:13]
+        self.assertEqual(
+            params[10:13],
+            ["envs", "prompt", "ignore_cache"],
+        )
+
+        layout = {}
+        noto = Mock(name="noto_font")
+        envs = {"PDF2ZH_PRESERVE_FONT_STYLE": "1"}
+
+        converter = TranslateConverter(
+            self.rsrcmgr,
+            "",
+            "",
+            0,
+            layout,
+            "ja",
+            "en",
+            "google",
+            "noto",
+            noto,
+            envs,
+            None,
+            False,
+        )
+        self.assertIsNotNone(converter.translator)
+        self.assertEqual(converter.noto_name, "noto")
+        self.assertIs(converter.noto, noto)
 
 
 if __name__ == "__main__":

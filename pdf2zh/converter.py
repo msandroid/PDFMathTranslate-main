@@ -1,17 +1,12 @@
 import concurrent.futures
 import logging
-import os
 import re
 import unicodedata
 from enum import Enum
 from string import Template
 from typing import Dict
 
-try:
-    import numpy as np
-except ImportError:
-    np = None  # numpy not available (e.g. iOS device without numpy built for device)
-
+import numpy as np
 from pdfminer.converter import PDFConverter
 from pdfminer.layout import LTChar, LTFigure, LTLine, LTPage
 from pdfminer.pdffont import PDFCIDFont, PDFUnicodeNotDefined
@@ -22,9 +17,16 @@ Font = fitz.Font
 from tenacity import retry, wait_fixed
 
 from pdf2zh.translator import (
-    AnythingLLMTranslator,
-    AppleTranslator,
+    Gemma4LiteRTLMPdfTranslator,
+    LiteRTLMPdfTranslator,
+    Lfm25GgufPdfTranslator,
+    Gemma3ItQatPdfTranslator,
+    TranslategemmaTranslator,
+    NLLBTranslator,
+    MadladTranslator,
     MLKitTranslator,
+    AppleTranslator,
+    AnythingLLMTranslator,
     ArgosTranslator,
     AzureOpenAITranslator,
     AzureTranslator,
@@ -38,48 +40,19 @@ from pdf2zh.translator import (
     GoogleTranslator,
     GrokTranslator,
     GroqTranslator,
-    MadladTranslator,
     ModelScopeTranslator,
-    NLLBTranslator,
     OllamaTranslator,
     OpenAIlikedTranslator,
     OpenAITranslator,
     QwenMtTranslator,
     SiliconTranslator,
     TencentTranslator,
-    TranslategemmaTranslator,
-    Gemma3ItQatPdfTranslator,
-    Lfm25GgufPdfTranslator,
-    Gemma4LiteRTLMPdfTranslator,
     XinferenceTranslator,
     ZhipuTranslator,
     X302AITranslator,
 )
 
 log = logging.getLogger(__name__)
-
-
-def _embed_font_basename(font_path: str) -> str:
-    return os.path.basename(font_path).lower() if font_path else ""
-
-
-def is_gonoto_universal_font(font_path: str) -> bool:
-    """True when the embedded file is Go Noto Universal (safe for noto-only paragraph rendering)."""
-    base = _embed_font_basename(font_path)
-    return "gonotokurrent" in base or "go-noto" in base
-
-
-def is_cjk_serif_embed_font(font_path: str) -> bool:
-    """True when the embedded file is Noto Serif CJK / Source Han (Latin via tiro is safer)."""
-    base = _embed_font_basename(font_path)
-    return "notoserifcjk" in base or "sourcehan" in base
-
-
-def _clip(val: int, lo: int, hi: int) -> int:
-    """Clip value to [lo, hi]. Uses numpy if available, else built-in."""
-    if np is not None:
-        return int(np.clip(val, lo, hi))
-    return max(lo, min(hi, val))
 
 
 class PDFConverterEx(PDFConverter):
@@ -91,9 +64,9 @@ class PDFConverterEx(PDFConverter):
 
     def begin_page(self, page, ctm) -> None:
         # 重载替换 cropbox
-        (x0, y0, x1, y1) = page.cropbox
-        (x0, y0) = apply_matrix_pt(ctm, (x0, y0))
-        (x1, y1) = apply_matrix_pt(ctm, (x1, y1))
+        x0, y0, x1, y1 = page.cropbox
+        x0, y0 = apply_matrix_pt(ctm, (x0, y0))
+        x1, y1 = apply_matrix_pt(ctm, (x1, y1))
         mediabox = (0, 0, abs(x0 - x1), abs(y0 - y1))
         self.cur_item = LTPage(page.pageno, mediabox)
 
@@ -181,7 +154,6 @@ class TranslateConverter(PDFConverterEx):
         envs: Dict = None,
         prompt: Template = None,
         ignore_cache: bool = False,
-        embed_font_path: str = "",
     ) -> None:
         super().__init__(rsrcmgr)
         self.vfont = vfont
@@ -190,7 +162,6 @@ class TranslateConverter(PDFConverterEx):
         self.layout = layout
         self.noto_name = noto_name
         self.noto = noto
-        self.embed_font_path = embed_font_path or ""
         self.translator: BaseTranslator = None
         # e.g. "ollama:gemma2:9b" -> ["ollama", "gemma2:9b"]
         param = service.split(":", 1)
@@ -198,44 +169,11 @@ class TranslateConverter(PDFConverterEx):
         service_model = param[1] if len(param) > 1 else None
         if not envs:
             envs = {}
-        for translator in [GoogleTranslator, MadladTranslator, NLLBTranslator, TranslategemmaTranslator, Gemma3ItQatPdfTranslator, Lfm25GgufPdfTranslator, Gemma4LiteRTLMPdfTranslator, AppleTranslator, MLKitTranslator, BingTranslator, DeepLTranslator, DeepLXTranslator, OllamaTranslator, XinferenceTranslator, AzureOpenAITranslator,
-                           OpenAITranslator, ZhipuTranslator, ModelScopeTranslator, SiliconTranslator, GeminiTranslator, AzureTranslator, TencentTranslator, DifyTranslator, AnythingLLMTranslator, ArgosTranslator, GrokTranslator, GroqTranslator, DeepseekTranslator, OpenAIlikedTranslator, QwenMtTranslator, X302AITranslator]:
+        for translator in [Gemma4LiteRTLMPdfTranslator, LiteRTLMPdfTranslator, Lfm25GgufPdfTranslator, Gemma3ItQatPdfTranslator, TranslategemmaTranslator, NLLBTranslator, MadladTranslator, MLKitTranslator, AppleTranslator, GoogleTranslator, BingTranslator, DeepLTranslator, DeepLXTranslator, OllamaTranslator, XinferenceTranslator, AzureOpenAITranslator, OpenAITranslator, ZhipuTranslator, ModelScopeTranslator, SiliconTranslator, GeminiTranslator, AzureTranslator, TencentTranslator, DifyTranslator, AnythingLLMTranslator, ArgosTranslator, GrokTranslator, GroqTranslator, DeepseekTranslator, OpenAIlikedTranslator, QwenMtTranslator, X302AITranslator]:
             if service_name == translator.name:
                 self.translator = translator(lang_in, lang_out, service_model, envs=envs, prompt=prompt, ignore_cache=ignore_cache)
         if not self.translator:
             raise ValueError("Unsupported translation service")
-        if self.embed_font_path:
-            log.warning(
-                "pdf2zh converter: lang_out=%s embed=%s gonoto=%s cjk_serif=%s noto_only=%s",
-                lang_out,
-                os.path.basename(self.embed_font_path),
-                is_gonoto_universal_font(self.embed_font_path),
-                is_cjk_serif_embed_font(self.embed_font_path),
-                self._use_noto_only_for_paragraphs(),
-            )
-
-    def _use_noto_only_for_paragraphs(self) -> bool:
-        """Render translated paragraphs entirely through embedded `noto` when safe (GoNoto universal)."""
-        if self.noto_name != "noto":
-            return False
-        if is_gonoto_universal_font(self.embed_font_path):
-            return True
-        if is_cjk_serif_embed_font(self.embed_font_path):
-            return False
-        return False
-
-    def _pick_paragraph_font_for_char(self, ch: str) -> str:
-        if self._use_noto_only_for_paragraphs():
-            return self.noto_name
-        fcur_: str | None = None
-        try:
-            if self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
-                fcur_ = "tiro"
-        except Exception:
-            pass
-        if fcur_ is None:
-            fcur_ = self.noto_name
-        return fcur_
 
     def receive_layout(self, ltpage: LTPage):
         # 段落
@@ -303,7 +241,7 @@ class TranslateConverter(PDFConverterEx):
                 # ltpage.height 可能是 fig 里面的高度，这里统一用 layout.shape
                 h, w = layout.shape
                 # 读取当前字符在 layout 中的类别
-                cx, cy = _clip(int(child.x0), 0, w - 1), _clip(int(child.y0), 0, h - 1)
+                cx, cy = np.clip(int(child.x0), 0, w - 1), np.clip(int(child.y0), 0, h - 1)
                 cls = layout[cy, cx]
                 # 锚定文档中 bullet 的位置
                 if child.get_text() == "•":
@@ -391,7 +329,7 @@ class TranslateConverter(PDFConverterEx):
                 # ltpage.height 可能是 fig 里面的高度，这里统一用 layout.shape
                 h, w = layout.shape
                 # 读取当前线条在 layout 中的类别
-                cx, cy = _clip(int(child.x0), 0, w - 1), _clip(int(child.y0), 0, h - 1)
+                cx, cy = np.clip(int(child.x0), 0, w - 1), np.clip(int(child.y0), 0, h - 1)
                 cls = layout[cy, cx]
                 if vstk and cls == xt_cls:      # 公式线条
                     vlstk.append(child)
@@ -428,27 +366,16 @@ class TranslateConverter(PDFConverterEx):
                 else:
                     log.exception(e, exc_info=False)
                 raise e
-        if hasattr(self.translator, "translate_stream"):
-            log.debug("receive_layout: calling translate_stream with %d segments (page=%s)", len(sstk), getattr(ltpage, 'pageno', '?'))
-            news = self.translator.translate_stream(sstk)
-            log.debug("receive_layout: translate_stream returned %d results", len(news))
-        else:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=self.thread
-            ) as executor:
-                news = list(executor.map(worker, sstk))
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.thread
+        ) as executor:
+            news = list(executor.map(worker, sstk))
 
         ############################################################
         # C. 新文档排版
         def raw_string(fcur: str, cstk: str):  # 编码字符串
             if fcur == self.noto_name:
-                hex_parts = []
-                for c in cstk:
-                    gid = self.noto.has_glyph(ord(c))
-                    if gid == 0:
-                        gid = self.noto.has_glyph(ord("?")) or 0
-                    hex_parts.append("%04x" % gid)
-                return "".join(hex_parts)
+                return "".join(["%04x" % self.noto.has_glyph(ord(c)) for c in cstk])
             elif isinstance(self.fontmap[fcur], PDFCIDFont):  # 判断编码长度
                 return "".join(["%04x" % ord(c) for c in cstk])
             else:
@@ -460,6 +387,7 @@ class TranslateConverter(PDFConverterEx):
             "ja": 1.1, "ko": 1.2, "en": 1.2, "ar": 1.0, "ru": 0.8, "uk": 0.8, "ta": 0.8
         }
         default_line_height = LANG_LINEHEIGHT_MAP.get(self.translator.lang_out.lower(), 1.1) # 小语种默认1.1
+        _x, _y = 0, 0
         ops_list = []
 
         def gen_op_txt(font, size, x, y, rtxt):
@@ -468,71 +396,77 @@ class TranslateConverter(PDFConverterEx):
         def gen_op_line(x, y, xlen, ylen, linewidth):
             return f"ET q 1 0 0 1 {x:f} {y:f} cm [] 0 d 0 J {linewidth:f} w 0 0 m {xlen:f} {ylen:f} l S Q BT "
 
-        def layout_paragraph_ops(
-            para_id: int,
-            new: str,
-            layout_size: float,
-        ):
-            """Simulate translated text with a given font size; advances and line breaks match layout_size."""
-            x = pstk[para_id].x
-            x0 = pstk[para_id].x0
-            x1 = pstk[para_id].x1
-            brk = pstk[para_id].brk
-            cstk = ""
-            fcur = None
-            lidx = 0
+        for id, new in enumerate(news):
+            x: float = pstk[id].x                       # 段落初始横坐标
+            y: float = pstk[id].y                       # 段落初始纵坐标
+            x0: float = pstk[id].x0                     # 段落左边界
+            x1: float = pstk[id].x1                     # 段落右边界
+            height: float = pstk[id].y1 - pstk[id].y0   # 段落高度
+            size: float = pstk[id].size                 # 段落字体大小
+            brk: bool = pstk[id].brk                    # 段落换行标记
+            cstk: str = ""                              # 当前文字栈
+            fcur: str = None                            # 当前字体 ID
+            lidx = 0                                    # 记录换行次数
             tx = x
             fcur_ = fcur
             ptr = 0
+            log.debug(f"< {y} {x} {x0} {x1} {size} {brk} > {sstk[id]} | {new}")
+
             ops_vals: list[dict] = []
-            ch = ""
 
             while ptr < len(new):
                 vy_regex = re.match(
                     r"\{\s*v([\d\s]+)\}", new[ptr:], re.IGNORECASE
-                )
-                mod = 0
-                if vy_regex:
+                )  # 匹配 {vn} 公式标记
+                mod = 0  # 文字修饰符
+                if vy_regex:  # 加载公式
                     ptr += len(vy_regex.group(0))
                     try:
                         vid = int(vy_regex.group(1).replace(" ", ""))
                         adv = vlen[vid]
                     except Exception:
-                        continue
-                    if var[vid][-1].get_text() and unicodedata.category(var[vid][-1].get_text()[0]) in ["Lm", "Mn", "Sk"]:
+                        continue  # 翻译器可能会自动补个越界的公式标记
+                    if var[vid][-1].get_text() and unicodedata.category(var[vid][-1].get_text()[0]) in ["Lm", "Mn", "Sk"]:  # 文字修饰符
                         mod = var[vid][-1].width
-                else:
+                else:  # 加载文字
                     ch = new[ptr]
-                    fcur_ = self._pick_paragraph_font_for_char(ch)
-                    if fcur_ == self.noto_name:
-                        adv = self.noto.char_lengths(ch, layout_size)[0]
+                    fcur_ = None
+                    try:
+                        if fcur_ is None and self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
+                            fcur_ = "tiro"  # 默认拉丁字体
+                    except Exception:
+                        pass
+                    if fcur_ is None:
+                        fcur_ = self.noto_name  # 默认非拉丁字体
+                    if fcur_ == self.noto_name: # FIXME: change to CONST
+                        adv = self.noto.char_lengths(ch, size)[0]
                     else:
-                        adv = self.fontmap[fcur_].char_width(ord(ch)) * layout_size
+                        adv = self.fontmap[fcur_].char_width(ord(ch)) * size
                     ptr += 1
-                if (
-                    fcur_ != fcur
-                    or vy_regex
-                    or x + adv > x1 + 0.1 * layout_size
+                if (                                # 输出文字缓冲区
+                    fcur_ != fcur                   # 1. 字体更新
+                    or vy_regex                     # 2. 插入公式
+                    or x + adv > x1 + 0.1 * size    # 3. 到达右边界（可能一整行都被符号化，这里需要考虑浮点误差）
                 ):
                     if cstk:
                         ops_vals.append({
                             "type": OpType.TEXT,
                             "font": fcur,
-                            "size": layout_size,
+                            "size": size,
                             "x": tx,
                             "dy": 0,
                             "rtxt": raw_string(fcur, cstk),
                             "lidx": lidx
                         })
                         cstk = ""
-                if brk and x + adv > x1 + 0.1 * layout_size:
+                if brk and x + adv > x1 + 0.1 * size:  # 到达右边界且原文段落存在换行
                     x = x0
                     lidx += 1
-                if vy_regex:
+                if vy_regex:  # 插入公式
                     fix = 0
-                    if fcur is not None:
+                    if fcur is not None:  # 段落内公式修正纵向偏移
                         fix = varf[vid]
-                    for vch in var[vid]:
+                    for vch in var[vid]:  # 排版公式字符
                         vc = chr(vch.cid)
                         ops_vals.append({
                             "type": OpType.TEXT,
@@ -543,8 +477,11 @@ class TranslateConverter(PDFConverterEx):
                             "rtxt": raw_string(self.fontid[vch.font], vc),
                             "lidx": lidx
                         })
-                    for l in varl[vid]:
-                        if l.linewidth < 5:
+                        if log.isEnabledFor(logging.DEBUG):
+                            lstk.append(LTLine(0.1, (_x, _y), (x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0)))
+                            _x, _y = x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0
+                    for l in varl[vid]:  # 排版公式线条
+                        if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
                             ops_vals.append({
                                 "type": OpType.LINE,
                                 "x": l.pts[0][0] + x - var[vid][0].x0,
@@ -554,104 +491,49 @@ class TranslateConverter(PDFConverterEx):
                                 "ylen": l.pts[1][1] - l.pts[0][1],
                                 "lidx": lidx
                             })
-                else:
-                    if not cstk:
+                else:  # 插入文字缓冲区
+                    if not cstk:  # 单行开头
                         tx = x
-                        if x == x0 and ch == " ":
+                        if x == x0 and ch == " ":  # 消除段落换行空格
                             adv = 0
                         else:
                             cstk += ch
                     else:
                         cstk += ch
-                adv -= mod
+                adv -= mod # 文字修饰符
                 fcur = fcur_
                 x += adv
+                if log.isEnabledFor(logging.DEBUG):
+                    lstk.append(LTLine(0.1, (_x, _y), (x, y)))
+                    _x, _y = x, y
+            # 处理结尾
             if cstk:
                 ops_vals.append({
                     "type": OpType.TEXT,
                     "font": fcur,
-                    "size": layout_size,
+                    "size": size,
                     "x": tx,
                     "dy": 0,
                     "rtxt": raw_string(fcur, cstk),
                     "lidx": lidx
                 })
-            max_lidx = max((v["lidx"] for v in ops_vals), default=0)
-            return ops_vals, max_lidx
 
-        # Draw in reading order (top-to-bottom, left-to-right) so overlapping segments render correctly
-        read_order = sorted(range(len(pstk)), key=lambda i: (-pstk[i].y, pstk[i].x))
+            line_height = default_line_height
 
-        for id in read_order:
-            new = news[id]
-            # モデルが入れる改行は 1 行レイアウトを壊しやすいので空白に潰す
-            new = new.replace("\r", " ").replace("\n", " ")
-            y = pstk[id].y
-            x0 = pstk[id].x0
-            x1 = pstk[id].x1
-            height = pstk[id].y1 - pstk[id].y0
-            base_size = pstk[id].size
-            brk = pstk[id].brk
-            log.debug(f"< {y} {pstk[id].x} {x0} {x1} {base_size} {brk} > {sstk[id]} | {new}")
+            while (lidx + 1) * size * line_height > height and line_height >= 1:
+                line_height -= 0.05
 
-            layout_size = base_size
-            best_ops = None
-            best_lh = default_line_height
-            best_layout_size = base_size
-            min_scale = 0.48
-
-            for _attempt in range(22):
-                ops_try, max_lidx = layout_paragraph_ops(id, new, layout_size)
-                lh = default_line_height
-                while (max_lidx + 1) * layout_size * lh > height and lh >= 0.75:
-                    lh -= 0.05
-                need_v = (max_lidx + 1) * layout_size * lh
-                fits = height <= 0 or need_v <= height * 1.008
-                best_ops = ops_try
-                best_lh = lh
-                best_layout_size = layout_size
-                if fits:
-                    break
-                layout_size *= 0.92
-                if layout_size < base_size * min_scale:
-                    break
-
-            max_lidx_out = max((v["lidx"] for v in best_ops), default=0) if best_ops else 0
-            if best_layout_size < base_size * 0.995 and height > 0:
-                log.info(
-                    "pdf2zh paragraph reflow: scaled font %.3f -> %.3f (bbox height %.1f, max_lidx=%d, lh=%.3f)",
-                    base_size,
-                    best_layout_size,
-                    height,
-                    max_lidx_out,
-                    best_lh,
-                )
-
-            for vals in best_ops:
+            for vals in ops_vals:
                 if vals["type"] == OpType.TEXT:
-                    # 本文はシミュレーション時の layout_size、公式断片は vch.size が入っている
-                    ops_list.append(gen_op_txt(
-                        vals["font"],
-                        vals["size"],
-                        vals["x"],
-                        vals["dy"] + y - vals["lidx"] * best_layout_size * best_lh,
-                        vals["rtxt"]
-                    ))
+                    ops_list.append(gen_op_txt(vals["font"], vals["size"], vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["rtxt"]))
                 elif vals["type"] == OpType.LINE:
-                    ops_list.append(gen_op_line(
-                        vals["x"],
-                        vals["dy"] + y - vals["lidx"] * best_layout_size * best_lh,
-                        vals["xlen"],
-                        vals["ylen"],
-                        vals["linewidth"]
-                    ))
+                    ops_list.append(gen_op_line(vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["xlen"], vals["ylen"], vals["linewidth"]))
 
         for l in lstk:  # 排版全局线条
             if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
                 ops_list.append(gen_op_line(l.pts[0][0], l.pts[0][1], l.pts[1][0] - l.pts[0][0], l.pts[1][1] - l.pts[0][1], l.linewidth))
 
         ops = f"BT {''.join(ops_list)}ET "
-        log.debug("receive_layout: done page=%s ops_list=%d ops_len=%d", getattr(ltpage, 'pageno', '?'), len(ops_list), len(ops))
         return ops
 
 

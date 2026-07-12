@@ -10,8 +10,7 @@ except ImportError:
     np = None
 
 if np is None:
-    import warnings
-    warnings.warn("numpy not available; IOSBridgeModel fallback will be used", ImportWarning)
+    raise ImportError("numpy is required for pdf2zh.doclayout")
 
 import ast
 
@@ -26,13 +25,10 @@ _has_cv2 = False
 
 try:
     import cv2
-    if np is not None:
-        # Verify cv2 is functional (not just a stub)
-        _test_img = np.zeros((2, 2, 3), dtype=np.uint8)
-        cv2.resize(_test_img, (1, 1))
-        _has_cv2 = True
-    else:
-        _has_cv2 = False
+    # Verify cv2 is functional (not just a stub)
+    _test_img = np.zeros((2, 2, 3), dtype=np.uint8)
+    cv2.resize(_test_img, (1, 1))
+    _has_cv2 = True
 except (ImportError, NotImplementedError, Exception):
     _has_cv2 = False
 
@@ -40,7 +36,7 @@ try:
     import onnx
     import onnxruntime
     _has_onnx = True
-except (ImportError, Exception):
+except ImportError:
     _has_onnx = False
 
 try:
@@ -206,6 +202,28 @@ class OnnxModel(DocLayoutModel):
             (new_h, new_w), preds[..., :4], (orig_h, orig_w)
         )
         return [YoloResult(boxes=preds, names=self._names)]
+
+
+OnnxModel._swift_inference_fn = None
+
+
+def _create_swift_ctypes_bridge_callable():
+    """Return swift_doclayout_inference from the host app binary for Swift registration."""
+    import ctypes
+
+    try:
+        main_program = ctypes.CDLL(None)
+        fn = main_program.swift_doclayout_inference
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+        ]
+        return fn
+    except (OSError, AttributeError):
+        return None
 
 
 # --- IOSBridgeModel: uses ctypes to call Swift ONNX bridge on iOS ---

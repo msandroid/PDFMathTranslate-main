@@ -118,6 +118,33 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 for xobjid, xobjstrm in dict_value(v).items():
                     self.xobjmap[xobjid] = xobjstrm
 
+    def do_Tf(self, fontid: PDFStackT, fontsize: PDFStackT) -> None:
+        # 2026-10-05 PDF gate F07 (translate.cli.font.unknown.pdf): an OCR text layer wrote "/Font1\x00 1 Tf".
+        # NUL is PDF whitespace, but pdfminer keeps it in the name, misses the Font resource and falls back to an
+        # anonymous PDFType1Font that has no fontid entry, so the converter raised KeyError and the whole PDF
+        # failed. Resolve the name without trailing NUL/whitespace, and give a truly undefined font an entry
+        # in fontid/fontmap so typesetting keeps going instead of raising.
+        name = literal_name(fontid)
+        font = self.fontmap.get(name)
+        if font is None and isinstance(name, str):
+            stripped = name.strip("\x00 \t\r\n\f")
+            font = self.fontmap.get(stripped)
+            if font is None:
+                log.warning("do_Tf: undefined font %r, using a fallback font", name)
+                font = self.rsrcmgr.get_font(None, {})
+                font.descent = 0
+                self.fontmap[stripped] = font
+                self.fontid[font] = stripped
+        if font is None:
+            super().do_Tf(fontid, fontsize)
+            return
+        self.textstate.font = font
+        fontsize_f = safe_float(fontsize)
+        if fontsize_f is None:
+            log.warning("do_Tf: invalid font size %r", fontsize)
+        else:
+            self.textstate.fontsize = fontsize_f
+
     def do_S(self) -> None:
         # 重载过滤非公式线条
         """Stroke path"""

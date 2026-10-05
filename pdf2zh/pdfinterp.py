@@ -252,8 +252,13 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 self.obj_patch[self.xobjmap[xobjid].objid] = (
                     f"q {ops_base}Q {a} {b} {c} {d} {e} {f} cm {ops_new}"
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                # 2026-10-05 PDF gate F06: a page drawn as one Form XObject (an included PDF page) kept all its
+                # English text when the translator failed here (Google Web 429), with no error for the caller to
+                # fall back on. Only layout/font failures keep the original form; translator failures propagate.
+                if getattr(exc, "pdf2zh_translation_failed", False):
+                    raise
+                log.warning("do_Do: form %r kept untranslated: %s", xobjid, exc)
         elif subtype is LITERAL_IMAGE and "Width" in xobj and "Height" in xobj:
             self.device.begin_figure(xobjid, (0, 0, 1, 1), MATRIX_IDENTITY)
             self.device.render_image(xobjid, xobj)

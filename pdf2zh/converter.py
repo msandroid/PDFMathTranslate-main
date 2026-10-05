@@ -365,6 +365,11 @@ class TranslateConverter(PDFConverterEx):
                     log.exception(e)
                 else:
                     log.exception(e, exc_info=False)
+                # 2026-10-05 PDF gate F06: tag it so pdfinterp.do_Do re-raises it instead of keeping the form untranslated.
+                try:
+                    e.pdf2zh_translation_failed = True
+                except Exception:
+                    pass
                 raise e
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self.thread

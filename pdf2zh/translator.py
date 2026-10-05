@@ -143,6 +143,18 @@ class BaseTranslator:
         if self.cache is not None:
             self.cache.add_params(k, v)
 
+    def _is_untranslated_echo(self, text: str, translation) -> bool:
+        """
+        True when `translation` is just `text` echoed back for a real language pair.
+        2026-10-05 PDF gate F06: such a value must never be served from or written to the cache,
+        or a PDF can come back silently untranslated without the engine ever running.
+        """
+        if translation is None or translation != text:
+            return False
+        if str(self.lang_in).lower() == str(self.lang_out).lower():
+            return False
+        return any(ch.isalpha() for ch in text)
+
     def translate(self, text: str, ignore_cache: bool = False) -> str:
         """
         Translate the text, and the other part should call this method.
@@ -151,11 +163,11 @@ class BaseTranslator:
         """
         if self.cache is not None and not (self.ignore_cache or ignore_cache):
             cache = self.cache.get(text)
-            if cache is not None:
+            if cache is not None and not self._is_untranslated_echo(text, cache):
                 return cache
 
         translation = self.do_translate(text)
-        if self.cache is not None:
+        if self.cache is not None and not self._is_untranslated_echo(text, translation):
             self.cache.set(text, translation)
         return translation
 
@@ -648,7 +660,7 @@ class LiteRTLMPdfTranslator(BaseTranslator):
                 continue
             if self.cache is not None and not self.ignore_cache:
                 cached = self.cache.get(t)
-                if cached is not None:
+                if cached is not None and not self._is_untranslated_echo(t, cached):
                     results[i] = cached
                     continue
             to_translate.append((i, t))
@@ -673,7 +685,7 @@ class LiteRTLMPdfTranslator(BaseTranslator):
                 )
                 translated = original
             results[i] = translated
-            if self.cache is not None:
+            if self.cache is not None and not self._is_untranslated_echo(original, translated):
                 self.cache.set(original, translated)
             if seq == 1 or seq == total or seq % 5 == 0:
                 logger.warning(
@@ -936,7 +948,7 @@ class AppleTranslator(BaseTranslator):
                 continue
             if self.cache is not None and not self.ignore_cache:
                 cached = self.cache.get(t)
-                if cached is not None:
+                if cached is not None and not self._is_untranslated_echo(t, cached):
                     results[i] = cached
                     continue
             to_translate.append((i, t))
@@ -955,7 +967,7 @@ class AppleTranslator(BaseTranslator):
             if not translated:
                 translated = original
             results[i] = translated
-            if self.cache is not None:
+            if self.cache is not None and not self._is_untranslated_echo(original, translated):
                 self.cache.set(original, translated)
         return results
 
@@ -1118,7 +1130,7 @@ class MLKitTranslator(BaseTranslator):
                 continue
             if self.cache is not None and not self.ignore_cache:
                 cached = self.cache.get(t)
-                if cached is not None:
+                if cached is not None and not self._is_untranslated_echo(t, cached):
                     results[i] = cached
                     continue
             to_translate.append((i, t))
@@ -1146,7 +1158,7 @@ class MLKitTranslator(BaseTranslator):
             if translated == original and original.strip():
                 same_count += 1
             results[i] = translated
-            if self.cache is not None:
+            if self.cache is not None and not self._is_untranslated_echo(original, translated):
                 self.cache.set(original, translated)
 
         if same_count > 0:

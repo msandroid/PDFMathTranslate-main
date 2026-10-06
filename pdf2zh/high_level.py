@@ -297,6 +297,10 @@ def translate_patch(
     )
 
     assert device is not None
+    # TB-0281: on-device bridge failure counts are per job (the app reuses one interpreter for every PDF).
+    reset_bridge_stats = getattr(device.translator, "reset_bridge_stats", None)
+    if reset_bridge_stats is not None:
+        reset_bridge_stats()
     obj_patch = {}
     interpreter = PDFPageInterpreterEx(rsrcmgr, device, obj_patch)
     if pages:
@@ -364,6 +368,12 @@ def translate_patch(
             logger.warning("translate_patch: processing page %d", page.pageno)
             interpreter.process_page(page)
             logger.warning("translate_patch: page %d done, obj_patch size=%d", page.pageno, len(obj_patch))
+
+    # TB-0281: judged once, at the end of the document: if the on-device bridge failed every segment it was
+    # given (too few to trip the translator's early abort), the job fails instead of returning the source PDF.
+    bridge_check = getattr(device.translator, "raise_if_bridge_never_succeeded", None)
+    if bridge_check is not None:
+        bridge_check()
 
     device.close()
     return obj_patch

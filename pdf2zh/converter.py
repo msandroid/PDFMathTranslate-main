@@ -14,9 +14,11 @@ from pdfminer.pdfinterp import PDFGraphicState, PDFResourceManager
 from pdfminer.utils import apply_matrix_pt, mult_matrix
 import fitz
 Font = fitz.Font
-from tenacity import retry, wait_fixed
+from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_fixed
 
 from pdf2zh.translator import (
+    GoogleRateLimitedError,
+    TranslationBridgeError,
     Gemma4LiteRTLMPdfTranslator,
     LiteRTLMPdfTranslator,
     Lfm25GgufPdfTranslator,
@@ -353,7 +355,17 @@ class TranslateConverter(PDFConverterEx):
         # B. 段落翻译
         log.debug("\n==========[SSTACK]==========\n")
 
-        @retry(wait=wait_fixed(1))
+        # Bounded: an unbounded retry turned a persistent failure (e.g. HTTP 429 from Google Web)
+        # into a translation that never ends. After the last attempt the error reaches the caller.
+        # A Google Web 429 is not retried at all: the blocked IP stays blocked, and the caller falls back.
+        # TB-0281: neither is TranslationBridgeError; the bridge already gave up, and every retry would call it
+        # again and count one more failure.
+        @retry(
+            wait=wait_fixed(1),
+            stop=stop_after_attempt(3),
+            retry=retry_if_not_exception_type((GoogleRateLimitedError, TranslationBridgeError)),
+            reraise=True,
+        )
         def worker(s: str):  # 多线程翻译
             if not s.strip() or re.match(r"^\{v\d+\}$", s):  # 空白和公式不翻译
                 return s
@@ -371,10 +383,20 @@ class TranslateConverter(PDFConverterEx):
                 except Exception:
                     pass
                 raise e
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.thread
-        ) as executor:
-            news = list(executor.map(worker, sstk))
+        # The first failure fails the job (worker re-raises it), so stop there: segments not yet started are
+        # cancelled instead of each calling the translator (and, on-device, the Swift bridge) for nothing.
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.thread)
+        try:
+            futures = [executor.submit(worker, s) for s in sstk]
+            for done in concurrent.futures.as_completed(futures):
+                done.result()
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        executor.shutdown(wait=True)
+        news = [f.result() for f in futures]
+        # TB-0281: "every segment failed" is judged once per document (translate_patch), not per page, so a
+        # cover page whose one segment hit a transient bridge error does not fail the whole job.
 
         ############################################################
         # C. 新文档排版

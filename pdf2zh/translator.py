@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import unicodedata
 from copy import copy
 from string import Template
@@ -88,6 +90,14 @@ def remove_control_characters(s):
     return "".join(ch for ch in s if unicodedata.category(ch)[0] != "C")
 
 
+class TranslationBridgeError(RuntimeError):
+    """An on-device Swift bridge (swift_*_translate) kept failing; the PDF job must fail, not return the source."""
+
+
+# TB-0281: guards BaseTranslator._bridge_counts (segments are translated on a thread pool).
+_BRIDGE_STATS_LOCK = threading.Lock()
+
+
 class BaseTranslator:
     name = "base"
     envs = {}
@@ -154,6 +164,74 @@ class BaseTranslator:
         if str(self.lang_in).lower() == str(self.lang_out).lower():
             return False
         return any(ch.isalpha() for ch in text)
+
+    # TB-0281: the on-device Swift bridges answer non-zero when the engine cannot translate (unsupported pair,
+    # missing model, timeout). Returning the source text for every such segment made a PDF in which nothing was
+    # translated come back as a success (macOS Apple: -1 for all 104 segments). An isolated failure still keeps
+    # that segment's source text so the document can finish; once failures are not isolated, the job fails.
+    # The counts belong to one translator instance, and TranslateConverter builds one per job (translate_patch
+    # also calls reset_bridge_stats()), so nothing leaks between jobs in the app's long-lived interpreter.
+    _BRIDGE_FAILURE_MIN = 3  # ratio rule: at least this many failures ...
+    _BRIDGE_FAILURE_MAX_SHARE = 0.2  # ... and more than this share of the attempts ...
+    _BRIDGE_RATIO_MIN_ATTEMPTS = 10  # ... once there are enough attempts for a share to mean anything
+    _BRIDGE_NEVER_OK_ABORT = 5  # this many failures with no success yet: stop early, the engine is not working
+
+    def reset_bridge_stats(self) -> None:
+        with _BRIDGE_STATS_LOCK:
+            self._bridge_counts = (0, 0)
+
+    def _bridge_record(self, succeeded: bool) -> tuple:
+        with _BRIDGE_STATS_LOCK:
+            ok_n, failed_n = getattr(self, "_bridge_counts", (0, 0))
+            if succeeded:
+                ok_n += 1
+            else:
+                failed_n += 1
+            self._bridge_counts = (ok_n, failed_n)
+            return ok_n, failed_n
+
+    def _bridge_ok(self, translated: str) -> str:
+        """Count one segment the Swift bridge translated; returns `translated` unchanged."""
+        self._bridge_record(True)
+        return translated
+
+    def _bridge_failures_not_isolated(self, ok_n: int, failed_n: int) -> bool:
+        total = ok_n + failed_n
+        if ok_n == 0 and failed_n >= self._BRIDGE_NEVER_OK_ABORT:
+            return True
+        return (
+            total >= self._BRIDGE_RATIO_MIN_ATTEMPTS
+            and failed_n >= self._BRIDGE_FAILURE_MIN
+            and failed_n > total * self._BRIDGE_FAILURE_MAX_SHARE
+        )
+
+    def _bridge_failed(self, ret, text: str) -> str:
+        """Count one bridge failure. Isolated: keep the source text. Otherwise raise TranslationBridgeError."""
+        ok_n, failed_n = self._bridge_record(False)
+        total = ok_n + failed_n
+        if self._bridge_failures_not_isolated(ok_n, failed_n):
+            raise TranslationBridgeError(
+                "%s: on-device translation failed for %d of %d segments (bridge returned %s)"
+                % (type(self).__name__, failed_n, total, ret)
+            )
+        logger.warning(
+            "%s: segment kept untranslated (bridge returned %s; %d failed of %d so far)",
+            type(self).__name__,
+            ret,
+            failed_n,
+            total,
+        )
+        return text
+
+    def raise_if_bridge_never_succeeded(self) -> None:
+        """Called once at the end of the document (translate_patch): bridge failures with no success at all fail
+        the job, even when there were too few segments to reach _BRIDGE_NEVER_OK_ABORT."""
+        with _BRIDGE_STATS_LOCK:
+            ok_n, failed_n = getattr(self, "_bridge_counts", (0, 0))
+        if failed_n and not ok_n:
+            raise TranslationBridgeError(
+                "%s: on-device translation failed for all %d segments" % (type(self).__name__, failed_n)
+            )
 
     def translate(self, text: str, ignore_cache: bool = False) -> str:
         """
@@ -233,9 +311,22 @@ class BaseTranslator:
         ) + self.get_rich_text_right_placeholder(id)
 
 
+class GoogleRateLimitedError(RuntimeError):
+    """Google Web answered 429 (or its /sorry/ block page). Not retried: the Swift caller falls back."""
+
+
 class GoogleTranslator(BaseTranslator):
     name = "google"
     lang_map = {"zh": "zh-CN"}
+
+    # translate.google.com/m rate-limits per source IP. Every GoogleTranslator in the process shares one
+    # request clock, so the worker threads (and back-to-back pages and PDFs) never burst.
+    _rate_lock = threading.Lock()
+    _next_request_at = 0.0
+    _min_interval_s = 0.35
+    # After a 429 the IP stays blocked for a while; calling again only extends the block.
+    _blocked_until = 0.0
+    _default_block_s = 300.0
 
     def __init__(self, lang_in, lang_out, model, ignore_cache=False, **kwargs):
         super().__init__(lang_in, lang_out, model, ignore_cache)
@@ -245,13 +336,49 @@ class GoogleTranslator(BaseTranslator):
             "User-Agent": "Mozilla/4.0 (compatible;MSIE 6.0;Windows NT 5.1;SV1;.NET CLR 1.1.4322;.NET CLR 2.0.50727;.NET CLR 3.0.04506.30)"  # noqa: E501
         }
 
+    @classmethod
+    def _wait_for_request_slot(cls):
+        with cls._rate_lock:
+            now = time.monotonic()
+            if now < cls._blocked_until:
+                raise GoogleRateLimitedError(
+                    f"Google Web is rate-limited for another {cls._blocked_until - now:.0f}s"
+                )
+            start_at = max(now, cls._next_request_at)
+            cls._next_request_at = start_at + cls._min_interval_s
+        delay = start_at - now
+        if delay > 0:
+            time.sleep(delay)
+
+    @classmethod
+    def _mark_rate_limited(cls, response):
+        block_s = cls._default_block_s
+        retry_after = response.headers.get("Retry-After", "")
+        if retry_after.isdigit():
+            block_s = max(block_s, float(retry_after))
+        with cls._rate_lock:
+            cls._blocked_until = max(cls._blocked_until, time.monotonic() + block_s)
+        logger.warning("GoogleTranslator: HTTP 429, pausing Google Web for %.0fs", block_s)
+
     def do_translate(self, text):
-        text = text[:5000]  # google translate max length
+        # Runs with nothing to translate (formula placeholders padded with spaces, a lone bracket) skip the request.
+        stripped = text.strip()
+        if not stripped or not any(ch.isalnum() for ch in stripped):
+            return text
+        leading = text[: len(text) - len(text.lstrip())]
+        trailing = text[len(text.rstrip()):]
+        query = stripped[:5000]  # google translate max length
+        self._wait_for_request_slot()
+        # (connect, read) seconds: without a timeout a stalled connection blocks the page forever.
         response = self.session.get(
             self.endpoint,
-            params={"tl": self.lang_out, "sl": self.lang_in, "q": text},
+            params={"tl": self.lang_out, "sl": self.lang_in, "q": query},
             headers=self.headers,
+            timeout=(10, 30),
         )
+        if response.status_code == 429 or "/sorry/" in response.url:
+            self._mark_rate_limited(response)
+            raise GoogleRateLimitedError(f"Google Web returned {response.status_code} (rate limited)")
         re_result = re.findall(
             r'(?s)class="(?:t0|result-container)">(.*?)<', response.text
         )
@@ -259,8 +386,11 @@ class GoogleTranslator(BaseTranslator):
             result = "IRREPARABLE TRANSLATION ERROR"
         else:
             response.raise_for_status()
+            if not re_result:
+                # A consent / "unusual traffic" page comes back as 200 without the result element.
+                raise ValueError("Google Web response has no translation")
             result = html.unescape(re_result[0])
-        return remove_control_characters(result)
+        return leading + remove_control_characters(result) + trailing
 
 
 class MadladTranslator(BaseTranslator):
@@ -317,9 +447,9 @@ class MadladTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("MadladTranslator: swift_madlad_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -386,9 +516,9 @@ class NLLBTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("NLLBTranslator: swift_nllb_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -455,9 +585,9 @@ class TranslategemmaTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("TranslategemmaTranslator: swift_translategemma_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -524,9 +654,78 @@ class Gemma3ItQatPdfTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("Gemma3ItQatPdfTranslator: swift_gemma3_it_qat_pdf_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
+            finally:
+                try:
+                    os.unlink(output_path)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.unlink(input_path)
+            except OSError:
+                pass
+
+
+class HyMT2GgufPdfTranslator(BaseTranslator):
+    """On-device Tencent Hy-MT2 1.8B GGUF. ctypes: swift_hy_mt2_pdf_translate."""
+
+    name = "hy_mt2_gguf"
+    lang_map = {}
+
+    def __init__(self, lang_in, lang_out, model, ignore_cache=False, **kwargs):
+        super().__init__(lang_in, lang_out, model or "", ignore_cache)
+        self._bridge_fn = None
+
+    def _get_bridge_function(self):
+        if self._bridge_fn is not None:
+            return self._bridge_fn
+        import ctypes
+        try:
+            main_program = ctypes.CDLL(None)
+            fn = main_program.swift_hy_mt2_pdf_translate
+            fn.restype = ctypes.c_int32
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+            ]
+            self._bridge_fn = fn
+            return self._bridge_fn
+        except (OSError, AttributeError) as e:
+            logger.warning("HyMT2GgufPdfTranslator: Failed to load swift_hy_mt2_pdf_translate: %s", e)
+            raise RuntimeError(
+                "Could not find swift_hy_mt2_pdf_translate. "
+                "Ensure Hy-MT2 PDF bridge is compiled."
+            ) from e
+
+    def do_translate(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+        import tempfile
+        import os
+        bridge_fn = self._get_bridge_function()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f_in:
+            f_in.write(text)
+            input_path = f_in.name
+        try:
+            out_fd, output_path = tempfile.mkstemp(suffix=".txt", prefix="hy_mt2_out_")
+            os.close(out_fd)
+            try:
+                ret = bridge_fn(
+                    input_path.encode("utf-8"),
+                    output_path.encode("utf-8"),
+                    self.lang_in.encode("utf-8"),
+                    self.lang_out.encode("utf-8"),
+                )
+                if ret != 0:
+                    logger.error("HyMT2GgufPdfTranslator: swift_hy_mt2_pdf_translate returned %s", ret)
+                    return self._bridge_failed(ret, text)
+                with open(output_path, "r", encoding="utf-8") as f_out:
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -593,9 +792,9 @@ class Lfm25GgufPdfTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("Lfm25GgufPdfTranslator: swift_lfm25_gguf_pdf_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -675,6 +874,8 @@ class LiteRTLMPdfTranslator(BaseTranslator):
         for seq, (i, original) in enumerate(to_translate, start=1):
             try:
                 translated = self.do_translate(original)
+            except TranslationBridgeError:
+                raise  # TB-0281: failures are no longer isolated; do not return a source-language PDF
             except Exception as e:
                 logger.error(
                     "%s: segment %d/%d failed: %s",
@@ -734,9 +935,9 @@ class LiteRTLMPdfTranslator(BaseTranslator):
                         self._ctypes_symbol,
                         ret,
                     )
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return remove_control_characters(f_out.read())
+                    return self._bridge_ok(remove_control_characters(f_out.read()))
             finally:
                 try:
                     os.unlink(output_path)
@@ -874,9 +1075,9 @@ class AppleTranslator(BaseTranslator):
                 )
                 if ret != 0:
                     logger.error("AppleTranslator: swift_apple_translate returned %s", ret)
-                    return text
+                    return self._bridge_failed(ret, text)
                 with open(output_path, "r", encoding="utf-8") as f_out:
-                    return f_out.read()
+                    return self._bridge_ok(f_out.read())
             finally:
                 try:
                     os.unlink(output_path)
@@ -935,7 +1136,8 @@ class AppleTranslator(BaseTranslator):
         if not text or not text.strip():
             return text
         if translated := self._call_utf8_bridge(text):
-            return remove_control_characters(translated)
+            return remove_control_characters(self._bridge_ok(translated))
+        # UTF-8 bridge missing or failed (-1, or output larger than the buffer): the file bridge counts the outcome.
         return remove_control_characters(self._call_file_bridge(text))
 
     def translate_stream(self, text_list: list) -> list:

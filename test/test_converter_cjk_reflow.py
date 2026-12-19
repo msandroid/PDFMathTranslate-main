@@ -20,6 +20,9 @@ class TestFoldCjkCompat(unittest.TestCase):
     def test_kangxi_radicals_map_to_ideographs(self):
         self.assertEqual(fold_cjk_compat("満⽔まで⽔を⼊れて⼀度"), "満水まで水を入れて一度")
 
+    def test_radical_supplement_forms(self):
+        self.assertEqual(fold_cjk_compat("保温は最⻑ 2 時間"), "保温は最長 2 時間")
+
     def test_other_text_untouched(self):
         s = "70℃・80℃ ＭＩＮ MAX ①"
         self.assertEqual(fold_cjk_compat(s), s)

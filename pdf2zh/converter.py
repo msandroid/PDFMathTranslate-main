@@ -156,9 +156,19 @@ def fold_cjk_compat(s: str) -> str:
     if not any(0x2E80 <= ord(c) <= 0x2FDF or 0xF900 <= ord(c) <= 0xFAFF for c in s):
         return s
     return "".join(
-        unicodedata.normalize("NFKC", c) if (0x2E80 <= ord(c) <= 0x2FDF or 0xF900 <= ord(c) <= 0xFAFF) else c
+        _CJK_RADICAL_SUPPLEMENT.get(c) or (
+            unicodedata.normalize("NFKC", c) if (0x2E80 <= ord(c) <= 0x2FDF or 0xF900 <= ord(c) <= 0xFAFF) else c
+        )
         for c in s
     )
+
+
+# CJK Radicals Supplement has no NFKC mapping; these Japanese forms show up in macOS-exported text
+# ("最⻑ 2 時間" on the kettle manual came back as "up to <tofu> 2 hours").
+_CJK_RADICAL_SUPPLEMENT = {
+    "\u2ec4": "西", "\u2ec6": "角", "\u2ed1": "長", "\u2ed8": "青", "\u2edd": "食", "\u2ee4": "鬼",
+    "\u2ee9": "黄", "\u2eeb": "斉", "\u2eed": "歯", "\u2eef": "竜", "\u2ef2": "亀",
+}
 
 
 # Line-breaking classes for reflow (simple kinsoku: these never start / end a line).

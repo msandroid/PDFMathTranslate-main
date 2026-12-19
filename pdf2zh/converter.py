@@ -139,6 +139,38 @@ class Paragraph:
         self.brk: bool = brk  # 换行标记
 
 
+def is_cjk_text_mark(ch: str) -> bool:
+    """Kana/CJK marks that are text, not formula glyphs: ー (Lm), 々 (Lm), ゝゞ, ゛゜ (Sk), U+3000 (Zs), ｰ ﾞ ﾟ."""
+    if not ch:
+        return False
+    o = ord(ch[0])
+    return 0x3000 <= o <= 0x30FF or 0xFF00 <= o <= 0xFFEF
+
+
+def fold_cjk_compat(s: str) -> str:
+    """Map Kangxi / CJK radical and compatibility ideograph code points (⽔ U+2F54) to the unified ideograph (水).
+
+    Fonts exported by macOS print often carry ToUnicode maps to these code points; machine translation
+    treats them as symbols and drops or garbles the words they are in.
+    """
+    if not any(0x2E80 <= ord(c) <= 0x2FDF or 0xF900 <= ord(c) <= 0xFAFF for c in s):
+        return s
+    return "".join(
+        unicodedata.normalize("NFKC", c) if (0x2E80 <= ord(c) <= 0x2FDF or 0xF900 <= ord(c) <= 0xFAFF) else c
+        for c in s
+    )
+
+
+# Line-breaking classes for reflow (simple kinsoku: these never start / end a line).
+_NO_LINE_START = set("、。，．・：；？！ー゛゜ヽヾゝゞ々〻）〕］｝〉》」』】〙〗〟’”｠»,.;:!?)]}%")
+_NO_LINE_END = set("（〔［｛〈《「『【〘〖〝‘“｟«([{")
+
+
+def is_breakable_wide(ch: str) -> bool:
+    """A line may break before and after a wide (CJK) character; Latin words stay whole."""
+    return unicodedata.east_asian_width(ch) in ("W", "F")
+
+
 # fmt: off
 class TranslateConverter(PDFConverterEx):
     def __init__(
@@ -225,6 +257,7 @@ class TranslateConverter(PDFConverterEx):
                 if (
                     char
                     and char != " "                                     # 非空格
+                    and not is_cjk_text_mark(char)                      # ー・々・全角スペース等は本文（Lm/Zs でも公式にしない）
                     and (
                         unicodedata.category(char[0])
                         in ["Lm", "Mn", "Sk", "Sm", "Zl", "Zp", "Zs"]   # 文字修饰符、数学符号、分隔符号
@@ -295,7 +328,11 @@ class TranslateConverter(PDFConverterEx):
                         if child.x0 > xt.x1 + 1:    # 添加行内空格
                             sstk[-1] += " "
                         elif child.x1 < xt.x0:      # 添加换行空格并标记原文段落存在换行
-                            sstk[-1] += " "
+                            # CJK 行末と行頭の間には空白を入れない（"プレ ート" だと翻訳器が語を分断する）
+                            prev_ch = sstk[-1][-1:] if sstk[-1] else ""
+                            cur_ch = child.get_text()[:1]
+                            if not (prev_ch and cur_ch and is_breakable_wide(prev_ch) and is_breakable_wide(cur_ch)):
+                                sstk[-1] += " "
                             pstk[-1].brk = True
                     else:                           # 根据当前字符构建一个新的段落
                         sstk.append("")
@@ -369,6 +406,7 @@ class TranslateConverter(PDFConverterEx):
         def worker(s: str):  # 多线程翻译
             if not s.strip() or re.match(r"^\{v\d+\}$", s):  # 空白和公式不翻译
                 return s
+            s = fold_cjk_compat(s)
             try:
                 new = self.translator.translate(s)
                 return new
@@ -423,138 +461,228 @@ class TranslateConverter(PDFConverterEx):
         def gen_op_line(x, y, xlen, ylen, linewidth):
             return f"ET q 1 0 0 1 {x:f} {y:f} cm [] 0 d 0 J {linewidth:f} w 0 0 m {xlen:f} {ylen:f} l S Q BT "
 
-        for id, new in enumerate(news):
-            x: float = pstk[id].x                       # 段落初始横坐标
-            y: float = pstk[id].y                       # 段落初始纵坐标
-            x0: float = pstk[id].x0                     # 段落左边界
-            x1: float = pstk[id].x1                     # 段落右边界
-            height: float = pstk[id].y1 - pstk[id].y0   # 段落高度
-            size: float = pstk[id].size                 # 段落字体大小
-            brk: bool = pstk[id].brk                    # 段落换行标记
-            cstk: str = ""                              # 当前文字栈
-            fcur: str = None                            # 当前字体 ID
-            lidx = 0                                    # 记录换行次数
-            tx = x
-            fcur_ = fcur
+        # TB: translated text is often longer than the source (ja->en roughly 1.5-2x the width). The upstream loop
+        # broke lines mid-word, never wrapped single-line paragraphs, and only tightened the line height, so long
+        # text ran past the right edge (clipped) or into the next block (overlap). Reflow now breaks at word
+        # boundaries, may use the free space down to the next block, and shrinks the font until the text fits.
+        left_margin = min((p.x0 for p in pstk), default=0.0)
+        page_w = float(getattr(ltpage, "width", 0.0) or 0.0)
+        page_right = page_w - left_margin if page_w > 2 * left_margin else page_w
+
+        def right_limit(idx: int) -> float:
+            """Right edge a paragraph may use: its own box when it wraps in the source, else up to the next block."""
+            p = pstk[idx]
+            if p.brk:
+                return p.x1
+            limit = max(p.x1, page_right)
+            for j, q in enumerate(pstk):
+                if j != idx and q.x0 >= p.x1 - 0.5 and min(p.y1, q.y1) - max(p.y0, q.y0) > 0:
+                    limit = min(limit, q.x0 - 0.5 * p.size)
+            return max(p.x1, limit)
+
+        def bottom_floor(idx: int) -> float:
+            """Lowest y the paragraph's text may reach: the block below in the same column, or one box height."""
+            p = pstk[idx]
+            floor = p.y0 - max(p.y1 - p.y0, 2 * p.size)
+            for j, q in enumerate(pstk):
+                if j != idx and q.y1 <= p.y0 + 0.5 and min(p.x1, q.x1) - max(p.x0, q.x0) > 0:
+                    floor = max(floor, q.y1 + 0.2 * p.size)
+            return min(floor, p.y0)
+
+        unit_adv_cache: dict = {}
+
+        def font_and_unit_adv(ch: str):
+            """Font id and advance at size 1 (advances scale linearly with the font size)."""
+            hit = unit_adv_cache.get(ch)
+            if hit is not None:
+                return hit
+            f = None
+            try:
+                if self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
+                    f = "tiro"  # 默认拉丁字体
+            except Exception:
+                pass
+            if f is None:
+                f = self.noto_name  # 默认非拉丁字体
+            if f == self.noto_name:
+                adv = self.noto.char_lengths(ch, 1.0)[0]
+            else:
+                adv = self.fontmap[f].char_width(ord(ch))
+            unit_adv_cache[ch] = (f, adv)
+            return f, adv
+
+        def formula_adv(vid: int) -> float:
+            mod = 0
+            if var[vid][-1].get_text() and unicodedata.category(var[vid][-1].get_text()[0]) in ["Lm", "Mn", "Sk"]:  # 文字修饰符
+                mod = var[vid][-1].width
+            return vlen[vid] - mod
+
+        def tokenize(new: str):
+            """Split into break units: ['space'|'word'|'wide'|'v'|'open', [items]], item = ('c', ch) | ('v', vid)."""
+            units: list = []
             ptr = 0
-            log.debug(f"< {y} {x} {x0} {x1} {size} {brk} > {sstk[id]} | {new}")
-
-            ops_vals: list[dict] = []
-
             while ptr < len(new):
-                vy_regex = re.match(
-                    r"\{\s*v([\d\s]+)\}", new[ptr:], re.IGNORECASE
-                )  # 匹配 {vn} 公式标记
-                mod = 0  # 文字修饰符
-                if vy_regex:  # 加载公式
+                vy_regex = re.match(r"\{\s*v([\d\s]+)\}", new[ptr:], re.IGNORECASE)  # 匹配 {vn} 公式标记
+                if vy_regex:
                     ptr += len(vy_regex.group(0))
                     try:
                         vid = int(vy_regex.group(1).replace(" ", ""))
-                        adv = vlen[vid]
+                        vlen[vid]
                     except Exception:
                         continue  # 翻译器可能会自动补个越界的公式标记
-                    if var[vid][-1].get_text() and unicodedata.category(var[vid][-1].get_text()[0]) in ["Lm", "Mn", "Sk"]:  # 文字修饰符
-                        mod = var[vid][-1].width
-                else:  # 加载文字
-                    ch = new[ptr]
-                    fcur_ = None
-                    try:
-                        if fcur_ is None and self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
-                            fcur_ = "tiro"  # 默认拉丁字体
-                    except Exception:
-                        pass
-                    if fcur_ is None:
-                        fcur_ = self.noto_name  # 默认非拉丁字体
-                    if fcur_ == self.noto_name: # FIXME: change to CONST
-                        adv = self.noto.char_lengths(ch, size)[0]
+                    if units and units[-1][0] == "open":
+                        units[-1][0] = "v"
+                        units[-1][1].append(("v", vid))
                     else:
-                        adv = self.fontmap[fcur_].char_width(ord(ch)) * size
-                    ptr += 1
-                if (                                # 输出文字缓冲区
-                    fcur_ != fcur                   # 1. 字体更新
-                    or vy_regex                     # 2. 插入公式
-                    or x + adv > x1 + 0.1 * size    # 3. 到达右边界（可能一整行都被符号化，这里需要考虑浮点误差）
-                ):
+                        units.append(["v", [("v", vid)]])
+                    continue
+                ch = new[ptr]
+                ptr += 1
+                it = ("c", ch)
+                if ch.isspace():
+                    units.append(["space", [("c", " ")]])
+                elif ch in _NO_LINE_START and units and units[-1][0] != "space":
+                    units[-1][1].append(it)
+                elif units and units[-1][0] == "open":
+                    units[-1][1].append(it)
+                    units[-1][0] = "wide" if is_breakable_wide(ch) else "word"
+                elif ch in _NO_LINE_END:
+                    units.append(["open", [it]])
+                elif is_breakable_wide(ch):
+                    units.append(["wide", [it]])
+                elif units and units[-1][0] == "word":
+                    units[-1][1].append(it)
+                else:
+                    units.append(["word", [it]])
+            return units
+
+        def item_adv(it, s: float) -> float:
+            if it[0] == "v":
+                return formula_adv(it[1])
+            return font_and_unit_adv(it[1])[1] * s
+
+        def flow(units, s: float, x_first: float, x_left: float, right: float):
+            """Greedy line breaking at size s. Returns lines of (item, x)."""
+            tol = 0.1 * s
+            lines: list = []
+            line: list = []
+            cx = x_first
+            ink = False
+            for kind, its in units:
+                widths = [item_adv(it, s) for it in its]
+                uw = sum(widths)
+                if kind == "space":
+                    if not ink and lines:  # 消除段落换行空格
+                        continue
+                    line.append((its[0], cx))
+                    cx += uw
+                    continue
+                if ink and cx + uw > right + tol:
+                    lines.append(line)
+                    line, cx, ink = [], x_left, False
+                if cx + uw > right + tol and len(its) > 1:  # longer than a whole line: break inside the word
+                    for it, w in zip(its, widths):
+                        if ink and cx + w > right + tol:
+                            lines.append(line)
+                            line, cx, ink = [], x_left, False
+                        line.append((it, cx))
+                        cx += w
+                        ink = True
+                    continue
+                for it, w in zip(its, widths):
+                    line.append((it, cx))
+                    cx += w
+                ink = True
+            lines.append(line)
+            while len(lines) > 1 and not any(it[0] == "v" or not it[1].isspace() for it, _ in lines[-1]):
+                lines.pop()
+            return lines
+
+        def emit(lines, s: float) -> list:
+            ops_vals: list = []
+            text_seen = False
+            for lidx, line in enumerate(lines):
+                cstk = ""
+                fcur = None
+                tx = 0.0
+
+                def flush():
                     if cstk:
                         ops_vals.append({
                             "type": OpType.TEXT,
                             "font": fcur,
-                            "size": size,
+                            "size": s,
                             "x": tx,
                             "dy": 0,
                             "rtxt": raw_string(fcur, cstk),
-                            "lidx": lidx
+                            "lidx": lidx,
                         })
-                        cstk = ""
-                if brk and x + adv > x1 + 0.1 * size:  # 到达右边界且原文段落存在换行
-                    x = x0
-                    lidx += 1
-                if vy_regex:  # 插入公式
-                    fix = 0
-                    if fcur is not None:  # 段落内公式修正纵向偏移
-                        fix = varf[vid]
-                    for vch in var[vid]:  # 排版公式字符
-                        vc = chr(vch.cid)
-                        ops_vals.append({
-                            "type": OpType.TEXT,
-                            "font": self.fontid[vch.font],
-                            "size": vch.size,
-                            "x": x + vch.x0 - var[vid][0].x0,
-                            "dy": fix + vch.y0 - var[vid][0].y0,
-                            "rtxt": raw_string(self.fontid[vch.font], vc),
-                            "lidx": lidx
-                        })
-                        if log.isEnabledFor(logging.DEBUG):
-                            lstk.append(LTLine(0.1, (_x, _y), (x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0)))
-                            _x, _y = x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0
-                    for l in varl[vid]:  # 排版公式线条
-                        if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
+
+                for it, ix in line:
+                    if it[0] == "v":  # 插入公式
+                        flush()
+                        cstk, fcur = "", None
+                        vid = it[1]
+                        fix = varf[vid] if text_seen else 0  # 段落内公式修正纵向偏移
+                        for vch in var[vid]:  # 排版公式字符
+                            vc = chr(vch.cid)
                             ops_vals.append({
-                                "type": OpType.LINE,
-                                "x": l.pts[0][0] + x - var[vid][0].x0,
-                                "dy": l.pts[0][1] + fix - var[vid][0].y0,
-                                "linewidth": l.linewidth,
-                                "xlen": l.pts[1][0] - l.pts[0][0],
-                                "ylen": l.pts[1][1] - l.pts[0][1],
-                                "lidx": lidx
+                                "type": OpType.TEXT,
+                                "font": self.fontid[vch.font],
+                                "size": vch.size,
+                                "x": ix + vch.x0 - var[vid][0].x0,
+                                "dy": fix + vch.y0 - var[vid][0].y0,
+                                "rtxt": raw_string(self.fontid[vch.font], vc),
+                                "lidx": lidx,
                             })
-                else:  # 插入文字缓冲区
-                    if not cstk:  # 单行开头
-                        tx = x
-                        if x == x0 and ch == " ":  # 消除段落换行空格
-                            adv = 0
-                        else:
-                            cstk += ch
-                    else:
-                        cstk += ch
-                adv -= mod # 文字修饰符
-                fcur = fcur_
-                x += adv
-                if log.isEnabledFor(logging.DEBUG):
-                    lstk.append(LTLine(0.1, (_x, _y), (x, y)))
-                    _x, _y = x, y
-            # 处理结尾
-            if cstk:
-                ops_vals.append({
-                    "type": OpType.TEXT,
-                    "font": fcur,
-                    "size": size,
-                    "x": tx,
-                    "dy": 0,
-                    "rtxt": raw_string(fcur, cstk),
-                    "lidx": lidx
-                })
+                        for l in varl[vid]:  # 排版公式线条
+                            if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
+                                ops_vals.append({
+                                    "type": OpType.LINE,
+                                    "x": l.pts[0][0] + ix - var[vid][0].x0,
+                                    "dy": l.pts[0][1] + fix - var[vid][0].y0,
+                                    "linewidth": l.linewidth,
+                                    "xlen": l.pts[1][0] - l.pts[0][0],
+                                    "ylen": l.pts[1][1] - l.pts[0][1],
+                                    "lidx": lidx,
+                                })
+                        continue
+                    ch = it[1]
+                    f = font_and_unit_adv(ch)[0]
+                    if f != fcur or not cstk:
+                        flush()
+                        cstk, fcur, tx = "", f, ix
+                    cstk += ch
+                    text_seen = True
+                flush()
+            return ops_vals
 
-            line_height = default_line_height
-
-            while (lidx + 1) * size * line_height > height and line_height >= 1:
-                line_height -= 0.05
-
-            for vals in ops_vals:
+        for id, new in enumerate(news):
+            p = pstk[id]
+            y: float = p.y                              # 段落初始纵坐标
+            size: float = p.size                        # 段落字体大小
+            log.debug(f"< {y} {p.x} {p.x0} {p.x1} {size} {p.brk} > {sstk[id]} | {new}")
+            units = tokenize(new)
+            right = right_limit(id)
+            room = p.y1 - bottom_floor(id)              # 可用高度（原段落高度 + 下方空白）
+            has_text = any(it[0] == "c" and not it[1].isspace() for _, its in units for it in its)
+            chosen = None
+            for scale in ((1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6) if has_text else (1.0,)):
+                s = size * scale
+                lines = flow(units, s, p.x, p.x0, right)
+                line_height = default_line_height
+                while len(lines) * s * line_height > room and line_height > 1.0 + 1e-6:
+                    line_height = max(1.0, line_height - 0.05)
+                chosen = (s, lines, line_height)
+                if len(lines) == 1 or len(lines) * s * line_height <= room + 1e-3:
+                    break
+            s, lines, line_height = chosen
+            y_top = y + (size - s)                      # 缩小字号时保持段落上边界
+            for vals in emit(lines, s):
                 if vals["type"] == OpType.TEXT:
-                    ops_list.append(gen_op_txt(vals["font"], vals["size"], vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["rtxt"]))
+                    ops_list.append(gen_op_txt(vals["font"], vals["size"], vals["x"], vals["dy"] + y_top - vals["lidx"] * s * line_height, vals["rtxt"]))
                 elif vals["type"] == OpType.LINE:
-                    ops_list.append(gen_op_line(vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["xlen"], vals["ylen"], vals["linewidth"]))
+                    ops_list.append(gen_op_line(vals["x"], vals["dy"] + y_top - vals["lidx"] * s * line_height, vals["xlen"], vals["ylen"], vals["linewidth"]))
 
         for l in lstk:  # 排版全局线条
             if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
